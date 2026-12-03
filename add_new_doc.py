@@ -13,6 +13,10 @@ from qdrant_client.http import models
 from sentence_transformers import SentenceTransformer
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from bs4 import BeautifulSoup
+from datetime import datetime, timezone
+
+from ordinai.chunking import locate
+from ordinai.corpus import make_doc_id
 
 # Use the universal partition instead of partition_pdf
 from unstructured.partition.auto import partition 
@@ -20,9 +24,21 @@ from unstructured.partition.auto import partition
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 load_dotenv()
 
-# Set your Google Drive paths
-RAW_DIR = os.path.expanduser("~/Library/CloudStorage/GoogleDrive-himanshumauryaa12@gmail.com/My Drive/OrdinAI_Raw_Data")
-CLEANED_DIR = os.path.expanduser("~/Library/CloudStorage/GoogleDrive-himanshumauryaa12@gmail.com/My Drive/OrdinAI_Cleaned_JSONs")
+# Google Drive paths (override with ORDINAI_RAW_DIR / ORDINAI_CLEANED_DIR)
+RAW_DIR = os.path.expanduser(os.getenv(
+    "ORDINAI_RAW_DIR",
+    "~/Library/CloudStorage/GoogleDrive-himanshumauryaa12@gmail.com/My Drive/OrdinAI_Raw_Data"))
+CLEANED_DIR = os.path.expanduser(os.getenv(
+    "ORDINAI_CLEANED_DIR",
+    "~/Library/CloudStorage/GoogleDrive-himanshumauryaa12@gmail.com/My Drive/OrdinAI_Cleaned_JSONs"))
+
+# unstructured partition strategy. v1 used "fast", which does no OCR, so
+# scanned PDFs produced little or no text. "auto" keeps "fast" and retries
+# with "ocr_only" when a PDF yields fewer than MIN_CHARS_PER_PAGE characters
+# per page. "hi_res" / "ocr_only" need unstructured's PDF extras and tesseract.
+PARSE_STRATEGY = os.getenv("ORDINAI_PARSE_STRATEGY", "auto")
+MIN_CHARS_PER_PAGE = int(os.getenv("ORDINAI_MIN_CHARS_PER_PAGE", "200"))
+COLLECTION = os.getenv("ORDINAI_INGEST_COLLECTION", "ordinai_finance")
 
 os.makedirs(RAW_DIR, exist_ok=True)
 os.makedirs(CLEANED_DIR, exist_ok=True)
@@ -71,13 +87,32 @@ def _download_to_raw_dir(url: str) -> tuple[str, str]:
     return raw_path, filename
 
 
-def _extract_with_unstructured(path: str) -> str:
-    print(f"⚙️ Extracting text with Unstructured...")
+def _partition_text(path: str, strategy: str) -> tuple[str, int]:
     try:
-        elements = partition(filename=path, strategy="fast")
+        elements = partition(filename=path, strategy=strategy)
     except Exception:
         elements = partition(filename=path)
-    return "\n\n".join([str(el).strip() for el in elements if str(el).strip()]).strip()
+    pages = {getattr(el.metadata, "page_number", None) for el in elements}
+    pages.discard(None)
+    text = "\n\n".join([str(el).strip() for el in elements if str(el).strip()]).strip()
+    return text, max(1, len(pages))
+
+
+def _extract_with_unstructured(path: str) -> str:
+    strategy = PARSE_STRATEGY
+    print(f"⚙️ Extracting text with Unstructured (strategy={strategy})...")
+    if strategy != "auto":
+        return _partition_text(path, strategy)[0]
+    text, n_pages = _partition_text(path, "fast")
+    if path.lower().endswith(".pdf") and len(text) / n_pages < MIN_CHARS_PER_PAGE:
+        print(f"🔍 Only {len(text)} chars over {n_pages} page(s); retrying with OCR...")
+        try:
+            ocr_text, _ = _partition_text(path, "ocr_only")
+            if len(ocr_text) > len(text):
+                return ocr_text
+        except Exception as e:
+            print(f"⚠️ OCR failed ({e}); keeping the fast-strategy text.")
+    return text
 
 
 def _extract_visible_html_text(path: str) -> str:
@@ -172,7 +207,9 @@ def ingest_new_document(url: str) -> None:
     json_path = os.path.join(CLEANED_DIR, json_filename)
     
     with open(json_path, 'w', encoding='utf-8') as f:
-        json.dump([{"text": full_text}], f, ensure_ascii=False)
+        # source_url / retrieved_at feed the corpus manifest (ordinai/corpus.py)
+        json.dump([{"text": full_text, "source_url": url,
+                    "retrieved_at": datetime.now(timezone.utc).isoformat()}], f, ensure_ascii=False)
         
     # 3. Chunking
     print("✂️ Chunking Parent and Child nodes...")
@@ -180,6 +217,8 @@ def ingest_new_document(url: str) -> None:
     child_splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=50)
     
     parent_chunks = parent_splitter.split_text(full_text)
+    parent_spans = locate(full_text, parent_chunks, 200)
+    doc_id = make_doc_id(filename)
     
     # 4. Embed & Upload
     print("🧠 Embedding on M2 Chip and Uploading to Qdrant...")
@@ -192,7 +231,9 @@ def ingest_new_document(url: str) -> None:
     
     try:
         for p_id, p_text in enumerate(parent_chunks):
+            p_start, p_end = parent_spans[p_id]
             child_chunks = child_splitter.split_text(p_text)
+            child_spans = locate(p_text, child_chunks, 50, base=p_start)
             for c_id, c_text in enumerate(child_chunks):
                 vector = embedder.encode(c_text).tolist()
                 payload = {
@@ -200,6 +241,14 @@ def ingest_new_document(url: str) -> None:
                     "child_text": c_text,
                     "parent_text": p_text,
                     "chunk_id": f"{filename}_p{p_id}_c{c_id}",
+                    # added in v0.2: offsets into the cleaned JSON text, for evaluation
+                    "doc_id": doc_id,
+                    "parent_id": f"{filename}_p{p_id}",
+                    "start": child_spans[c_id][0],
+                    "end": child_spans[c_id][1],
+                    "parent_start": p_start,
+                    "parent_end": p_end,
+                    "source_url": url,
                 }
                 vectors.append(vector)
                 payloads.append(payload)
@@ -207,7 +256,7 @@ def ingest_new_document(url: str) -> None:
 
         if vectors:
             qdrant.upsert(
-                collection_name="ordinai_finance",
+                collection_name=COLLECTION,
                 points=models.Batch(ids=ids, vectors=vectors, payloads=payloads),
             )
         else:

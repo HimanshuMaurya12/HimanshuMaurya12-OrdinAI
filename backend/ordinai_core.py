@@ -1,120 +1,95 @@
+"""OrdinAI engine used by the FastAPI backend.
+
+Since v0.2 this is a thin wrapper over ``ordinai.pipeline.OrdinAIPipeline``.
+The system it serves is chosen with the ``ORDINAI_SYSTEM`` environment
+variable (a name from ``configs/systems.json``). The default, ``S1``, is the
+v1 pipeline against the Qdrant Cloud collection ``ordinai_finance``, so the
+API behaves as before, with two changes: generation runs at temperature 0,
+and every call's timings, token usage and model id are logged.
+
+``generate_answer`` still returns ``(answer_markdown, {source_file: text})``,
+which is what ``main.py`` and the React frontend expect.
+"""
+
+import json
+import logging
 import os
-from typing import Dict, Tuple
+import sys
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 from dotenv import load_dotenv
-from qdrant_client import QdrantClient
-from sentence_transformers import SentenceTransformer
-import anthropic
 
-# Load environment variables
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ordinai.config import system_config  # noqa: E402
+from ordinai.pipeline import OrdinAIPipeline  # noqa: E402
+
 load_dotenv()
+log = logging.getLogger("ordinai")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+NO_CONTEXT = ("I couldn't find relevant information in the regulatory database. "
+              "Please try rephrasing your query.")
+GENERIC_ERROR = "An error occurred while generating the report. Please check the backend logs for details."
+
 
 class OrdinAIEngine:
-    def __init__(self):
-        print("Initializing OrdinAI Core...")
-        
-        # 1. Initialize Local Embedder
-        self.embedder = SentenceTransformer('BAAI/bge-large-en-v1.5', device='cpu') 
-        
-        # 2. Connect to Qdrant Cloud
-        self.qdrant = QdrantClient(
-            url=os.getenv("QDRANT_URL"), 
-            api_key=os.getenv("QDRANT_API_KEY")
-        )
-        self.collection_name = "ordinai_finance"
-        
-        # 3. Connect to Claude
-        self.claude = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-        
-    def retrieve_context(self, query: str, top_k: int = 6) -> Dict[str, str]:
-        """Embeds the query and fetches the best Parent Nodes from Qdrant."""
-        print(f"Searching database for: '{query}'")
-        
+    def __init__(self, system: Optional[str] = None):
+        name = system or os.getenv("ORDINAI_SYSTEM", "S1")
+        print(f"Initializing OrdinAI Core (system {name})...")
+        self.cfg = system_config(name)
+        self.pipeline = OrdinAIPipeline(self.cfg)
+
+    def retrieve_context(self, query: str) -> Dict[str, str]:
+        """Kept for compatibility: {source_file: passage text}."""
         try:
-            query_vector = self.embedder.encode(query).tolist()
-            
-            search_response = self.qdrant.query_points(
-                collection_name=self.collection_name,
-                query=query_vector,
-                limit=top_k
-            )
-            
-            unique_parents = {}
-            for hit in search_response.points:
-                source = hit.payload.get('source_file', 'Unknown Source')
-                parent_text = hit.payload.get('parent_text', '')
-                
-                # source_file -> parent_text for frontend compatibility
-                if source not in unique_parents:
-                    unique_parents[source] = parent_text
-                    
-            return unique_parents
+            passages = self.pipeline.retriever.retrieve(query) if self.pipeline.retriever else []
         except Exception as e:
-            print(f"Qdrant Search Error: {e}")
+            log.error("Retrieval error: %s", e)
             return {}
+        out: Dict[str, str] = {}
+        for p in passages:
+            out.setdefault(p.source_file, p.text)
+        return out
 
     def generate_answer(self, query: str) -> Tuple[str, Dict[str, str]]:
-        """Retrieves context and asks Claude to generate a cited response."""
-        
-        contexts = self.retrieve_context(query)
-        
-        if not contexts:
-            return "I couldn't find relevant information in the regulatory database. Please try rephrasing your query.", {}
-
-        formatted_context = ""
-        # Now contexts is {source: text}, so iterate accordingly
-        for i, (source, text) in enumerate(contexts.items(), 1):
-            formatted_context += f"--- DOCUMENT {i} (Source: {source}) ---\n{text}\n\n"
-
-        # Improved Prompt: Allows synthesis while maintaining citations
-        system_prompt = (
-            "You are OrdinAI, an advanced financial compliance assistant for the Indian BFSI sector. "
-            "Use the provided Document Context to answer the user's query comprehensively. "
-            "If the exact answer is not available, summarize the closest relevant regulations found in the context. "
-            "If the context is completely irrelevant, state: 'I cannot find this in the current database.' "
-            "CRITICAL RULES:\n"
-            "1. You MUST cite the source file for EVERY major claim using this exact format: [Source: filename.pdf].\n"
-            "2. Format your response with clear Markdown headings (H2, H3) and bullet points."
-        )
-
-        user_prompt = f"Context Documents:\n{formatted_context}\n\nUser Query: {query}"
-
-        print("Generating response via Claude...")
-
         try:
-            # Using the messages API which is the current standard
-            response = self.claude.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=1500,
-                system=system_prompt,
-                messages=[
-                    {"role": "user", "content": user_prompt}
-                ]
-            )
-            return response.content[0].text, contexts
+            record = self.pipeline.run(query)
         except Exception as e:
-            error_msg = str(e)
-            print(f"Claude API Error: {error_msg}")
-            
-            # Provide more helpful error messages
-            if "api_key" in error_msg.lower() or "authentication" in error_msg.lower():
-                return "Error: Invalid or missing Anthropic API key. Please check your .env file.", contexts
-            elif "rate_limit" in error_msg.lower():
-                return "Error: Rate limit exceeded. Please try again later.", contexts
-            elif "model" in error_msg.lower():
-                return "Error: Invalid model specified. Please check the model name.", contexts
-            else:
-                # Return a user-friendly error message
-                return f"An error occurred while generating the report. Please check the backend logs for details.", contexts
+            log.error("Pipeline error: %s", e)
+            return GENERIC_ERROR, {}
+
+        log.info("query_log %s", json.dumps({
+            "system": record["system"], "passages": [p["unit_id"] for p in record["passages"]],
+            "timings_ms": record["timings_ms"], "usage": record["usage"],
+            "generator_model": record["generator_model"], "error": record["error"],
+        }))
+        sources = OrdinAIPipeline.sources_dict(record)
+        if self.cfg.retrieval.mode != "none" and not record["passages"]:
+            return NO_CONTEXT, {}
+        err = record.get("error")
+        if err:
+            low = err.lower()
+            if "api_key" in low or "authentication" in low:
+                return "Error: Invalid or missing Anthropic API key. Please check your .env file.", sources
+            if "rate_limit" in low:
+                return "Error: Rate limit exceeded. Please try again later.", sources
+            if "model" in low:
+                return "Error: Invalid model specified. Please check the model name.", sources
+            return GENERIC_ERROR, sources
+        return record["answer"], sources
 
     def close(self):
-        self.qdrant.close()
+        r = self.pipeline.retriever
+        if r is not None and r.vs is not None:
+            r.vs.close()
+
 
 if __name__ == "__main__":
     engine = OrdinAIEngine()
     test_query = "Summarize the Responsible Business Conduct framework for Small Finance Banks regarding Customer Service."
     answer, used_context = engine.generate_answer(test_query)
-    print("\n" + "="*50)
+    print("\n" + "=" * 50)
     print(answer)
     engine.close()
-

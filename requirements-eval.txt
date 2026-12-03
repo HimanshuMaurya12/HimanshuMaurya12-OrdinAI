@@ -1,0 +1,4 @@
+# Generation metrics only (eval/ragas_eval.py). Retrieval metrics, human-eval sheets,
+# agreement statistics and paired tests need nothing beyond the standard library.
+ragas>=0.4      # uses the ragas.metrics.collections API
+openai>=1.0     # client for the OpenAI-compatible judge endpoint (any provider, incl. local open-weight servers)
