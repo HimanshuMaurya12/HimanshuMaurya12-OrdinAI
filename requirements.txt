@@ -1,0 +1,11 @@
+# OrdinAI v0.2: indexing, retrieval, generation (the backend keeps backend/requirements.txt)
+# Install: pip install -r requirements.txt
+# Exact versions used for any reported number must be frozen with `pip freeze > requirements.lock.txt`
+# and committed next to the run (see README, Reproducing results).
+
+sentence-transformers>=2.3.1     # bge-large-en-v1.5 embeddings, bge-reranker cross-encoder
+qdrant-client>=1.10.0            # local embedded mode (path=...) and Qdrant Cloud
+langchain-text-splitters>=0.0.1  # v1's RecursiveCharacterTextSplitter (a ported copy is used if missing)
+anthropic>=0.18.1                # v1 generator
+python-dotenv>=1.0.0
+numpy>=1.24                      # fast in-memory search; optional

@@ -1,0 +1,64 @@
+{
+  "_comment": "Named systems for baselines (B*), OrdinAI variants (S*) and ablations (A*). Each entry overrides PipelineConfig defaults in ordinai/config.py; 'extends' inherits another entry. Systems that change chunking or the embedding model need their own index (own local_dir and qdrant_path): build it with python -m ordinai.index --system <name>. IDs follow the draft 'Baselines and Evaluation' section.",
+
+  "S1": {
+    "description": "OrdinAI-v1 exactly as deployed: Qdrant Cloud collection ordinai_finance, v1 payload (no offsets). Read-only.",
+    "index": {"backend": "qdrant", "collection": "ordinai_finance", "legacy_payload": true, "local_dir": "indexes/v1_legacy"}
+  },
+
+  "S1-v2": {
+    "description": "OrdinAI-v1 settings re-indexed with offsets, doc ids and a manifest, in a local embedded Qdrant.",
+    "index": {"backend": "qdrant", "collection": "ordinai_v2_char", "local_dir": "indexes/v2_char", "qdrant_path": "indexes/v2_char/qdrant"}
+  },
+
+  "B0": {"extends": "S1-v2", "description": "Closed-book: same generator and prompt, no context.",
+         "retrieval": {"mode": "none"}},
+
+  "B1": {"description": "Naive dense RAG: flat 512-token (~2,048-char) chunks, 10% overlap, top 5, no parent expansion.",
+         "chunking": {"strategy": "flat"},
+         "index": {"backend": "qdrant", "collection": "ordinai_v2_flat", "local_dir": "indexes/v2_flat", "qdrant_path": "indexes/v2_flat/qdrant"},
+         "retrieval": {"top_k": 5, "parent_expansion": false, "dedupe_by_file": false}},
+
+  "B1-matched": {"extends": "B1", "description": "B1 with k raised so mean context length matches S1-v2 on the dev split. Set top_k from scripts/match_context.py; 6 is a placeholder.",
+         "retrieval": {"top_k": 6}},
+
+  "B2": {"extends": "B1", "description": "Naive sparse RAG: BM25 over B1's flat chunks.",
+         "retrieval": {"mode": "bm25"}},
+
+  "B3": {"extends": "S1-v2", "description": "Child-only: the 6 children, no parent expansion (= ablation A1 off).",
+         "retrieval": {"parent_expansion": false}},
+
+  "A2": {"extends": "S1-v2", "description": "Dedupe by file off: top 6 distinct parents.",
+         "retrieval": {"dedupe_by_file": false}},
+  "A5-k3": {"extends": "S1-v2", "retrieval": {"top_k": 3}},
+  "A5-k10": {"extends": "S1-v2", "retrieval": {"top_k": 10}},
+  "A7": {"extends": "S1-v2", "description": "Strict refusal prompt.", "generation": {"prompt": "strict"}},
+
+  "A3-p1000": {"extends": "S1-v2", "chunking": {"parent_chars": 1000, "parent_overlap": 100},
+               "index": {"collection": "ordinai_v2_p1000", "local_dir": "indexes/v2_p1000", "qdrant_path": "indexes/v2_p1000/qdrant"}},
+  "A3-p4000": {"extends": "S1-v2", "chunking": {"parent_chars": 4000, "parent_overlap": 400},
+               "index": {"collection": "ordinai_v2_p4000", "local_dir": "indexes/v2_p4000", "qdrant_path": "indexes/v2_p4000/qdrant"}},
+  "A4-c200": {"extends": "S1-v2", "chunking": {"child_chars": 200, "child_overlap": 25},
+              "index": {"collection": "ordinai_v2_c200", "local_dir": "indexes/v2_c200", "qdrant_path": "indexes/v2_c200/qdrant"}},
+  "A4-c800": {"extends": "S1-v2", "chunking": {"child_chars": 800, "child_overlap": 100},
+              "index": {"collection": "ordinai_v2_c800", "local_dir": "indexes/v2_c800", "qdrant_path": "indexes/v2_c800/qdrant"}},
+  "A6-minilm": {"extends": "S1-v2", "embedding": {"model": "sentence-transformers/all-MiniLM-L6-v2"},
+                "index": {"collection": "ordinai_v2_minilm", "local_dir": "indexes/v2_minilm", "qdrant_path": "indexes/v2_minilm/qdrant"}},
+
+  "S2": {"extends": "S1-v2", "description": "Hybrid: dense + BM25 over children, fused with reciprocal rank fusion (k=60), 50 candidates each.",
+         "retrieval": {"mode": "hybrid", "candidate_k": 50}},
+  "S3": {"extends": "S2", "description": "S2 + cross-encoder reranker over the top 50 fused children.",
+         "retrieval": {"reranker": "BAAI/bge-reranker-base", "rerank_candidates": 50}},
+  "S3-sec": {"extends": "S3", "description": "S3 with section-aware parents (numbered legal sections; character splitter as fallback).",
+         "chunking": {"strategy": "section"},
+         "index": {"collection": "ordinai_v2_section", "local_dir": "indexes/v2_section", "qdrant_path": "indexes/v2_section/qdrant"}},
+
+  "S1-v2-prov": {"extends": "S1-v2", "description": "S1-v2 with sentence-level JSON citations checked by the provenance parser (strict).",
+                 "generation": {"prompt": "provenance"}},
+  "S3-sec-prov": {"extends": "S3-sec", "generation": {"prompt": "provenance"}},
+
+  "smoke": {"description": "Offline smoke test: hash embedder, in-memory store, no LLM. Numbers are meaningless.",
+            "embedding": {"model": "hash-256"},
+            "index": {"backend": "memory", "local_dir": "indexes/smoke"},
+            "generation": {"backend": "none"}}
+}

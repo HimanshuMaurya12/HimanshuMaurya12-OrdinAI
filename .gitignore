@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+.env
+
+# Local indexes, evaluation runs and derived corpus data (rebuild with the commands in README)
+indexes/
+runs/
+data/
+human_eval/
