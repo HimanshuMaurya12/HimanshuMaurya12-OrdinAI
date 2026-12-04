@@ -46,7 +46,8 @@ section.
 | Parent expansion, dedupe by file (v1 rules) | `ordinai/retriever.py` | `retrieval.parent_expansion`, `retrieval.dedupe_by_file` |
 | Sentence-level citations, provenance check, strict refusal | `ordinai/provenance.py`, `ordinai/prompts.py` | `generation.prompt = "provenance"` |
 | Strict refusal prompt (ablation A7) | `ordinai/prompts.py` | `generation.prompt = "strict"` |
-| Temperature 0, timings, token usage, model id | `ordinai/generator.py`, `ordinai/pipeline.py` | always on |
+| Timings, token usage, model id per call | `ordinai/generator.py`, `ordinai/pipeline.py` | always on |
+| Temperature (off by default; see below) | `ordinai/generator.py` | `generation.temperature` |
 | Open-weight generator (vLLM, Ollama, llama.cpp, TGI) | `ordinai/generator.py` | `generation.backend = "openai_compatible"` |
 | Retrieval metrics, bootstrap CIs, paired tests | `eval/metrics.py`, `eval/run_eval.py`, `eval/compare.py` | |
 | RAGAS (any OpenAI-compatible judge) | `eval/ragas_eval.py` | |
@@ -55,8 +56,17 @@ section.
 
 The FastAPI backend now runs on this package. `ORDINAI_SYSTEM` picks the
 system it serves; the default `S1` reads the existing Qdrant Cloud collection
-`ordinai_finance` exactly as before, except that generation runs at
-temperature 0 and each call's timings, tokens and model id are logged.
+`ordinai_finance` exactly as before, and also logs each call's timings,
+tokens and model id.
+
+**Temperature.** v1 sends no temperature, and neither does any system here by
+default. The draft evaluation section asks for temperature 0. That works on
+`claude-sonnet-4-6` only with `anthropic<2`: SDK 2.x sends API version
+2026-10-21, which rejects `temperature` on every model, and the code then
+stops with an error rather than silently sampling at the default. To run at
+temperature 0, install `anthropic>=1,<2` and add
+`--set generation.temperature=0`; otherwise report 3 runs (mean and SD), as
+the draft's reproducibility table already allows.
 
 ### Systems
 
@@ -147,5 +157,5 @@ the API reported.
 python -m unittest discover -s tests -v
 ```
 
-The tests use only the standard library and a synthetic corpus in
+The 32 tests use only the standard library and a synthetic corpus in
 `tests/fixtures/corpus`, so they run without models, Qdrant or API keys.

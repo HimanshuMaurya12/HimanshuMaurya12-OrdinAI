@@ -227,7 +227,20 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(s3.retrieval.mode, "hybrid")
         self.assertTrue(s3.retrieval.reranker)
         self.assertEqual(system_config("S1").index.collection, "ordinai_finance")
-        self.assertEqual(system_config("S1").generation.temperature, 0.0)
+        self.assertIsNone(system_config("S1").generation.temperature)
+        self.assertTrue(os.path.isabs(system_config("S1-v2").index.qdrant_path))
+
+    def test_temperature_by_sdk_version(self):
+        from ordinai.generator import anthropic_temperature_kwargs
+
+        def old_create(model, max_tokens, messages, temperature=None): ...
+        def new_create(model, max_tokens, messages): ...
+        self.assertEqual(anthropic_temperature_kwargs("2.17.0", new_create, None), {})
+        self.assertEqual(anthropic_temperature_kwargs("0.40.0", old_create, 0.0), {"temperature": 0.0})
+        self.assertEqual(anthropic_temperature_kwargs("1.3.0", new_create, 0.0),
+                         {"extra_body": {"temperature": 0.0}})
+        with self.assertRaises(ValueError):
+            anthropic_temperature_kwargs("2.17.0", new_create, 0.0)
 
     def test_override_and_validation(self):
         self.assertEqual(parse_override("retrieval.top_k=10"), {"retrieval": {"top_k": 10}})

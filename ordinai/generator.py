@@ -1,7 +1,8 @@
 """Generator back ends. All record token usage, the model id the API reports
 and wall-clock time, which v1 did not (build plan step 3).
 
-* ``anthropic``          the v1 generator (Claude via the Anthropic API)
+* ``anthropic``          the v1 generator (Claude via the Anthropic API); see
+                         ``anthropic_temperature_kwargs`` for temperature
 * ``openai_compatible``  any OpenAI-style /v1/chat/completions server, which is
                          how open-weight models are usually served (vLLM,
                          Ollama, llama.cpp server, TGI). Uses only the
@@ -40,20 +41,52 @@ class NullGenerator(Generator):
         return Generation(text="", model=None)
 
 
+def anthropic_temperature_kwargs(sdk_version: str, create_fn, temperature: Optional[float]) -> Dict[str, object]:
+    """How to send ``temperature`` with the installed Anthropic SDK.
+
+    * ``None``: send nothing (v1 behaviour; works on every SDK and API version).
+    * SDK 0.x: a keyword argument.
+    * SDK 1.x: removed from the method signature but the SDK still sends API
+      version 2023-06-01, which accepts it for claude-sonnet-4-6; sent through
+      ``extra_body``.
+    * SDK 2.x and later: the SDK sends API version 2026-10-21, which rejects
+      temperature on every model. Raise rather than silently drop it, because
+      a run configured for temperature 0 must not quietly sample at 1.
+    """
+    if temperature is None:
+        return {}
+    import inspect
+
+    try:
+        params = inspect.signature(create_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "temperature" in params:
+        return {"temperature": temperature}
+    major = int(sdk_version.split(".")[0]) if sdk_version[:1].isdigit() else 0
+    if major < 2:
+        return {"extra_body": {"temperature": temperature}}
+    raise ValueError(
+        f"anthropic SDK {sdk_version} sends API version 2026-10-21, which rejects temperature. "
+        "Set generation.temperature to null (default sampling) or install anthropic<2 to keep it.")
+
+
 class AnthropicGenerator(Generator):
     def __init__(self, cfg: GenerationConfig):
         import anthropic
 
         self.cfg = cfg
         self.client = anthropic.Anthropic(api_key=os.getenv(cfg.api_key_env))
+        self.sdk_version = getattr(anthropic, "__version__", "0")
+        self.extra = anthropic_temperature_kwargs(self.sdk_version, self.client.messages.create,
+                                                  cfg.temperature)
 
     def generate(self, system: str, user: str) -> Generation:
         t = time.perf_counter()
         try:
             resp = self.client.messages.create(
-                model=self.cfg.model, max_tokens=self.cfg.max_tokens,
-                temperature=self.cfg.temperature, system=system,
-                messages=[{"role": "user", "content": user}],
+                model=self.cfg.model, max_tokens=self.cfg.max_tokens, system=system,
+                messages=[{"role": "user", "content": user}], **self.extra,
             )
         except Exception as e:  # surfaced in the run record, never swallowed silently
             return Generation(text="", model=self.cfg.model, error=f"{type(e).__name__}: {e}",
@@ -78,9 +111,10 @@ class OpenAICompatibleGenerator(Generator):
     def generate(self, system: str, user: str) -> Generation:
         body = {
             "model": self.cfg.model, "max_tokens": self.cfg.max_tokens,
-            "temperature": self.cfg.temperature,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
+        if self.cfg.temperature is not None:
+            body["temperature"] = self.cfg.temperature
         req = urllib.request.Request(
             self.cfg.base_url.rstrip("/") + "/chat/completions",
             data=json.dumps(body).encode("utf-8"),

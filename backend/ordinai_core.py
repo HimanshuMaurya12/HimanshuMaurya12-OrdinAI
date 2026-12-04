@@ -4,8 +4,8 @@ Since v0.2 this is a thin wrapper over ``ordinai.pipeline.OrdinAIPipeline``.
 The system it serves is chosen with the ``ORDINAI_SYSTEM`` environment
 variable (a name from ``configs/systems.json``). The default, ``S1``, is the
 v1 pipeline against the Qdrant Cloud collection ``ordinai_finance``, so the
-API behaves as before, with two changes: generation runs at temperature 0,
-and every call's timings, token usage and model id are logged.
+API behaves as before; in addition, every call's timings, token usage and
+model id are logged.
 
 ``generate_answer`` still returns ``(answer_markdown, {source_file: text})``,
 which is what ``main.py`` and the React frontend expect.

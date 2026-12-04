@@ -7,7 +7,8 @@ lists what differs.
 
 Defaults reproduce OrdinAI-v1 as built at commit 8b04e5d (dense parent-child
 retrieval, top 6 children, first parent per source file, Claude generator),
-with one exception that every evaluation run needs: ``temperature`` is 0.
+except that every call's timings, token usage and model id are recorded.
+Temperature is not sent by default; see ``GenerationConfig.temperature``.
 """
 
 from __future__ import annotations
@@ -96,7 +97,10 @@ class GenerationConfig:
     base_url: Optional[str] = None  # openai_compatible only
     api_key_env: str = "ANTHROPIC_API_KEY"
     max_tokens: int = 1500
-    temperature: float = 0.0
+    # None = send no temperature (v1 behaviour). 0.0 makes runs near-deterministic
+    # on claude-sonnet-4-6, but only with anthropic<2: SDK 2.x sends API version
+    # 2026-10-21, which rejects temperature on every model (see README).
+    temperature: Optional[float] = None
     # "legacy" = v1 prompt (summarise closest regulation when unsure);
     # "strict" = refuse unless a passage answers the question (ablation A7);
     # "provenance" = strict + sentence-level JSON citations (step 7).
@@ -139,6 +143,12 @@ def build_config(overrides: Optional[Dict[str, Any]] = None) -> PipelineConfig:
     if overrides:
         _apply(cfg, copy.deepcopy(overrides))
     _validate(cfg)
+    # Relative index paths are relative to the repository, not the working
+    # directory, so the backend (run from backend/) and the CLIs agree.
+    for attr in ("local_dir", "qdrant_path"):
+        p = getattr(cfg.index, attr)
+        if p and not os.path.isabs(p):
+            setattr(cfg.index, attr, str(REPO_ROOT / p))
     return cfg
 
 
